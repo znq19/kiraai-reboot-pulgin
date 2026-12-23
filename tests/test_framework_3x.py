@@ -330,6 +330,40 @@ async def main():
     await p7.on_llm_request(types.SimpleNamespace(sid=sid7), req7, None)
     check("3x 摘要未变不再写盘", saves["n"] == 1, saves["n"])
 
+    # 7b) store 旧头 + 请求里已有新头（KSM 重排、非头部）：认领新头，不注回旧摘要
+    sid7b = "qq:dm:10007"
+    await sm.update_session(sid7b, content=[
+        [build_summary_chunk("NEW-HEAD-7B")[0], {"role": "user", "content": "u7b"}]
+    ])
+    p7b, _ = await new_plugin({})
+    p7b._store_set(sid7b, "OLD-STORE-7B")
+    req7b = LLMRequest(messages=[
+        OpenAIMessage(role="user", content="plain-first"),
+        OpenAIMessage(**build_summary_chunk("NEW-HEAD-7B")[0]),
+        OpenAIMessage(role="user", content="tail"),
+    ])
+    await p7b.on_llm_request(types.SimpleNamespace(sid=sid7b), req7b, None)
+    check("3x store 旧头/请求新头（重排）→ 认领新头且不注旧摘要",
+          p7b._store.get(sid7b) == "NEW-HEAD-7B" and len(req7b.messages) == 3
+          and "OLD-STORE-7B" not in str(req7b.messages[0].content),
+          f"store={p7b._store.get(sid7b)} len={len(req7b.messages)}")
+
+    # 7c) store 有摘要但请求里只有别的会话摘要（无本会话摘要）：保留本会话摘要桥接
+    sid7c = "qq:dm:10007"
+    await sm.update_session(sid7c, content=[[{"role": "user", "content": "only-tail"}]])
+    p7c, _ = await new_plugin({})
+    p7c._store_set(sid7c, "OWN-STORE-7C")
+    req7c = LLMRequest(messages=[
+        OpenAIMessage(role="user", content="plain"),
+        OpenAIMessage(**build_summary_chunk("OTHER-SESSION-SUM")[0]),
+        OpenAIMessage(role="user", content="tail"),
+    ])
+    await p7c.on_llm_request(types.SimpleNamespace(sid=sid7c), req7c, None)
+    check("3x 本会话头缺失时仍桥接 store 摘要",
+          str(req7c.messages[0].content).find("OWN-STORE-7C") >= 0
+          and p7c._store.get(sid7c) == "OWN-STORE-7C",
+          str(req7c.messages[0].content)[:40])
+
     # 8) F4 atomic apply: concurrent append not lost
     sid8 = "qq:dm:10008"
     await seed(sid8, 2)

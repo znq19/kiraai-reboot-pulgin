@@ -943,11 +943,13 @@ class RebootPlugin(BasePlugin):
     async def _bridge_summary(self, sid: str, req: LLMRequest) -> None:
         """Re-inject the cumulative summary for this request only.
 
-        摘要只从「当前会话磁盘记忆头部」认领（权威）；req 头部出现摘要时只用来
-        避免重复注入（可能是 ADS 的请求级桥接），**不**拿它写 store——KSM 合并
-        视图里别的会话摘要头也可能排在前面，全量扫描/盲目认领会把别人的摘要
-        当成本会话的存进 store（下次 /resume 合并串味）。
-        磁盘记忆头被框架窗口挤掉且 store 仍有本会话摘要时，才把摘要临时桥回请求。
+        性能与隔离：
+        - 请求头已经是摘要（当前记忆头 / ADS 请求级桥接）→ 立即返回，**不读库**；
+        - 本会话 store 有摘要且请求里已出现同文本摘要（KSM 时间序可能把它排在
+          中间）→ 不重复注入、不读库；
+        - store 为空时才读一次当前会话磁盘记忆头来认领（权威来源）；
+        - 只有磁盘头被框架窗口挤掉且 store 仍有本会话摘要时，才把摘要临时桥回请求。
+        别的会话摘要（无本会话标记）永不认领。
         """
         if not self.keep_summary_alive or not self.cumulative_summary or self._store is None:
             return
@@ -955,7 +957,65 @@ class RebootPlugin(BasePlugin):
             messages = list(req.messages or [])
             if not messages:
                 return
-            # 1) 当前会话磁盘记忆头部（权威）
+
+            def _head_summary_text():
+                for message in messages[:2]:
+                    if _msg_get(message, "role") == "system":
+                        continue
+                    return self._summary_text_from_message(message)
+                return None
+
+            # 1) 请求头已有摘要：无需任何处理（也不读库）
+            if _head_summary_text():
+                return
+
+            stored = (self._store.get(sid) or "").strip()
+            sid_tag = f"[session: {sid}]"
+            any_summary = False
+            own_prefixed = None
+            for message in messages:
+                content = _msg_get(message, "content")
+                if not isinstance(content, str) or SUMMARY_MARKER not in content[:240]:
+                    continue
+                text = self._summary_text_from_message(message)
+                if text is None:
+                    continue
+                any_summary = True
+                if stored and text.strip() == stored:
+                    return  # 本会话摘要已经在请求里（可能被 KSM 重排），不重复注入
+                if own_prefixed is None and sid_tag in content[:240]:
+                    own_prefixed = text
+
+            # 2) 旧版 KSM 带 [session: <本会话 sid>] 前缀的摘要：才按本会话认领
+            if own_prefixed:
+                self._adopt_summary_head(sid, own_prefixed, len(messages) > 1)
+                return
+
+            # 3) 请求里已有摘要但与 store 不同（可能是 KSM 重排后的本会话新头，
+            #    也可能是别的会话/其它写者）：读一次磁盘记忆头，以当前会话的真实头为准。
+            if stored and any_summary:
+                try:
+                    chunks = await self._sm_read_chunks(sid)
+                except Exception:
+                    chunks = []
+                head = ""
+                if chunks and is_summary_chunk(chunks[0]):
+                    head = extract_summary_text(
+                        str(_msg_get(chunks[0][0], "content", "") or "")
+                    )
+                if head and head.strip() != stored:
+                    # 本会话头已更新（如 ADS 同秒补写、KSM 重排）：认领新头；
+                    # 新摘要内容已在请求里，不再把旧 store 摘要注回去造成双摘要。
+                    self._adopt_summary_head(sid, head, True)
+                    return
+
+            # 4) 本会话 store 有摘要 → 桥回请求头（不读库）
+            if stored:
+                req.messages[:0] = [OpenAIMessage(**build_summary_chunk(stored)[0])]
+                self._log(f"summary head missing, bridged back for this request ({len(stored)} chars)")
+                return
+
+            # 5) store 为空：读一次磁盘记忆头并认领（不注入）
             try:
                 chunks = await self._sm_read_chunks(sid)
             except Exception:
@@ -966,32 +1026,6 @@ class RebootPlugin(BasePlugin):
                 )
                 if head:
                     self._adopt_summary_head(sid, head, True)
-                    return
-            # 2) 请求头部已有摘要（ADS 请求级桥接等）：不重复注入，也不认领
-            for message in messages[:2]:
-                if _msg_get(message, "role") == "system":
-                    continue
-                if self._summary_text_from_message(message):
-                    return
-                break
-            # 2b) 旧版 KSM 会加 [session: <sid>] 前缀：只有显式标了本会话 sid 的才认领
-            sid_tag = f"[session: {sid}]"
-            for message in messages:
-                content = _msg_get(message, "content")
-                if not isinstance(content, str):
-                    continue
-                head = content[:240]
-                if sid_tag in head and SUMMARY_MARKER in head:
-                    text = self._summary_text_from_message(message)
-                    if text:
-                        self._adopt_summary_head(sid, text, len(messages) > 1)
-                        return
-            # 3) 两边都没有：本会话 store 有摘要才桥接（不认领其它会话的摘要）
-            stored = (self._store.get(sid) or "").strip()
-            if not stored:
-                return
-            req.messages[:0] = [OpenAIMessage(**build_summary_chunk(stored)[0])]
-            self._log(f"summary head missing, bridged back for this request ({len(stored)} chars)")
         except Exception:
             pass
 
@@ -1054,6 +1088,10 @@ class RebootPlugin(BasePlugin):
         if task is not None and not task.done():
             task.cancel()
         self._last_tool_reset.pop(sid, None)
+        self._own_writes.pop(sid, None)
+        lk = self._locks.get(sid)
+        if lk is not None and not lk.locked():
+            self._locks.pop(sid, None)
         self._log(f"session {sid} cleared/deleted, cumulative summary dropped")
 
     # ── store helpers ────────────────────────────────────────────────────────
