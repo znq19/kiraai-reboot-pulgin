@@ -1163,7 +1163,8 @@ class RebootPlugin(BasePlugin):
             own_list[:] = [e for e in own_list
                            if isinstance(e, (list, tuple)) and len(e) >= 2
                            and isinstance(e[1], (int, float))
-                           and (e[1] == 0.0 or now - e[1] < 60.0)]
+                           and not isinstance(e[1], bool)
+                           and now - e[1] < 60.0]
             if own_list:
                 fp_event = self._mem_fingerprint(payload.get("old_memory") or [])
                 for i, e in enumerate(own_list):

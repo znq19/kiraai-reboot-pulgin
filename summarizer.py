@@ -446,10 +446,8 @@ class CumulativeSummaryStore:
         # Timestamps have one second resolution, so ties are broken by insertion
         # order: reverse first, then stable-sort by timestamp, so the most recently
         # inserted entries survive a same-second batch.
-        items = list(self._data.items())
-        items.reverse()
-        items.sort(key=lambda kv: _ts(kv[1]), reverse=True)
-        self._data = dict(items[: max(1, int(max_entries))])
+        items = sorted(self._data.items(), key=lambda kv: _ts(kv[1]))
+        self._data = dict(items[-max(1, int(max_entries)):])
         return overflow
 
     def save(self) -> None:
