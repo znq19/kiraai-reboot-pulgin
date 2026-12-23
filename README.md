@@ -201,6 +201,7 @@ data/plugins/reboot_plugin/
 
 - **三轮审计补充**：`_bridge_summary` store 为空且镜像/记忆头无摘要时增加 30s 负缓存（session_memory_written/deleted 立即失效），不再每请求读整段 content；ADS 侧热重载切换 `enable_reset_command` 后在未命中命令时惰性重算让位（不依赖 on.loaded 重放，避免两边都不响应）。
 
+- **`delete_session` 模式自删保护**：删除重建前记录旧记忆指纹（`_own_deletes` 列表，60s、支持连续多次），自己 `delete_session` 触发的 `session_deleted` 事件被忽略——不再取消刚排的异步摘要任务或清空累计 store；真实外部删除仍正常清理。
 - **ADS 让位惰性刷新更稳**：`handle_command` 入口统一 2s 节流重算（覆盖命令表为空/已命中两条漏刷新路径），按「ADS 是否激活 + 开关 + 关键词列表」归一化比较；负缓存读失败不写入、追加容量清理。
 - **性能：摘要桥不再每请求读库**。请求头已是摘要（当前记忆头 / ADS 请求级桥接）或 store 摘要文本已在请求中（KSM 重排到中间）时零 DB 读；仅当请求里出现与 store 不同的摘要（可能是 KSM 重排后的本会话新头）才读一次当前会话记忆头并认领，以新头为准不注回旧摘要（修复 KSM 重排 + ADS 同秒改写时 OLD/NEW 双摘要）。session 删除时一并清理空闲锁与 own-writes 记录。
 

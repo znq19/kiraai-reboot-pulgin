@@ -339,6 +339,9 @@ class RebootPlugin(BasePlugin):
         # schedule). Matching is by content, not by count: a pending event from an
         # earlier write can arrive after ours and would otherwise consume the marker.
         self._own_writes: Dict[str, list] = {}
+        # delete_session 模式自删事件指纹（sid -> [[fp, ts], ...]）：忽略自己
+        # 删除重建触发的 session_deleted，避免清掉刚写的摘要/在飞摘要任务
+        self._own_deletes: Dict[str, list] = {}
         self._event_bus = None
         self._command_map: Dict[str, bool] = {}
         self._ads_plugin_id: Optional[str] = None
@@ -617,6 +620,7 @@ class RebootPlugin(BasePlugin):
         self._locks.clear()
         self._last_tool_reset.clear()
         self._own_writes.clear()
+        self._own_deletes.clear()
         self._command_map.clear()
         self._head_read_block_until.clear()
         if self._store is not None:
@@ -1151,8 +1155,27 @@ class RebootPlugin(BasePlugin):
     async def _on_session_deleted(self, event) -> None:
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
-        if sid:
-            self._forget_session(sid)
+        if not sid:
+            return
+        own_list = self._own_deletes.get(sid)
+        if own_list:
+            now = time.monotonic()
+            own_list[:] = [e for e in own_list
+                           if isinstance(e, (list, tuple)) and len(e) >= 2
+                           and (e[1] == 0.0 or now - e[1] < 60.0)]
+            if own_list:
+                fp_event = self._mem_fingerprint(payload.get("old_memory") or [])
+                for i, e in enumerate(own_list):
+                    if e[0] == fp_event:
+                        own_list.pop(i)
+                        if not own_list:
+                            self._own_deletes.pop(sid, None)
+                        self._log(f"ignored own delete-session event for {sid}")
+                        return
+                self._own_deletes.pop(sid, None)
+            else:
+                self._own_deletes.pop(sid, None)
+        self._forget_session(sid)
 
     def _forget_session(self, sid: str) -> None:
         self._store_forget(sid)
@@ -1161,6 +1184,7 @@ class RebootPlugin(BasePlugin):
             task.cancel()
         self._last_tool_reset.pop(sid, None)
         self._own_writes.pop(sid, None)
+        self._own_deletes.pop(sid, None)
         self._head_read_block_until.pop(sid, None)
         lk = self._locks.get(sid)
         if lk is not None and not lk.locked():
@@ -1228,6 +1252,29 @@ class RebootPlugin(BasePlugin):
     async def _sm_recreate(self, sid: str, chunks) -> None:
         """delete_session 模式：删除并重建空壳再写入（两代）。"""
         sm = self.session_mgr
+        # 删除前记录旧记忆指纹：自己 delete_session 触发的 session_deleted 事件
+        # 晚到时不能把刚写的摘要/store/在飞摘要任务清掉。
+        try:
+            old_mem = []
+            if hasattr(sm, "read_memory"):
+                old_mem = [list(c) for c in (sm.read_memory(sid) or [])]
+            else:
+                s_old = await sm.get_session(sid, ensure_session=False)
+                old_mem = [list(c) for c in (s_old.content if s_old else [])]
+            now = time.monotonic()
+            for _k in list(self._own_deletes):
+                lst = [e for e in (self._own_deletes.get(_k) or [])
+                       if isinstance(e, (list, tuple)) and len(e) >= 2
+                       and now - e[1] <= 60.0]
+                if lst:
+                    self._own_deletes[_k] = lst
+                else:
+                    self._own_deletes.pop(_k, None)
+            self._own_deletes.setdefault(sid, []).append(
+                [self._mem_fingerprint(old_mem), now]
+            )
+        except Exception:
+            pass
         res = sm.delete_session(sid)
         if inspect.isawaitable(res):
             await res

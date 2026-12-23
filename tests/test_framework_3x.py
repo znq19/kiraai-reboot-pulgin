@@ -488,6 +488,29 @@ async def main():
     check("3x 命令表为空时 handle_command 仍惰性刷新恢复关键词",
           "/resum" in p12._command_map and ev12.stopped is True, p12._command_map)
 
+    # 13) P1: delete_session 模式 + 摘要：自己 delete 触发的 session_deleted 事件不能清掉 store/任务
+    sid13 = "qq:dm:10013"
+    await seed(sid13, 2)
+    old13 = [list(c) for c in (await sm.get_session(sid13, ensure_session=False)).content]
+    p13, _ = await new_plugin({
+        "section_command.enable_resum_command": True,
+        "section_reset.clear_mode": "delete_session",
+        "section_summary.enable_summary": True,
+        "section_summary.summarize_mode": "sync",
+        "section_debug.verbose_log": False,
+    })
+    await p13.handle_command(make_cmd_event("/resume", sid13))
+    stored13 = p13._store.get(sid13) if p13._store else ""
+    check("3x delete_session 重置后摘要写入 store", bool(stored13), stored13[:40])
+    await p13._on_session_deleted(types.SimpleNamespace(payload={
+        "session": sid13, "old_memory": old13}))
+    check("3x delete_session 自删事件被忽略（store 保留）",
+          bool(p13._store.get(sid13)), repr(p13._store.get(sid13))[:40])
+    await p13._on_session_deleted(types.SimpleNamespace(payload={
+        "session": sid13, "old_memory": [[{"role": "user", "content": "other"}]]}))
+    check("3x 外部删除事件仍正常清空 store",
+          not p13._store.get(sid13), repr(p13._store.get(sid13))[:40])
+
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
     print(f"TOTAL {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
