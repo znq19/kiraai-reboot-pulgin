@@ -399,6 +399,8 @@ class CumulativeSummaryStore:
 
     def set(self, sid: str, summary: str) -> None:
         self._ensure_loaded()
+        # 刷新插入顺序：同秒并列时裁剪按插入序取最新，原地更新需把键移到末尾
+        self._data.pop(sid, None)
         self._data[sid] = {"summary": summary, "updated_at": int(time.time())}
 
     def pop(self, sid: str) -> None:
@@ -444,10 +446,8 @@ class CumulativeSummaryStore:
         # Timestamps have one second resolution, so ties are broken by insertion
         # order: reverse first, then stable-sort by timestamp, so the most recently
         # inserted entries survive a same-second batch.
-        items = list(self._data.items())
-        items.reverse()
-        items.sort(key=lambda kv: _ts(kv[1]), reverse=True)
-        self._data = dict(items[: max(1, int(max_entries))])
+        items = sorted(self._data.items(), key=lambda kv: _ts(kv[1]))
+        self._data = dict(items[-max(1, int(max_entries)):])
         return overflow
 
     def save(self) -> None:

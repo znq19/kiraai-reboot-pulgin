@@ -197,6 +197,23 @@ data/plugins/reboot_plugin/
 
 ## 更新日志
 
+### v2.1.5
+
+- **三轮审计补充**：`_bridge_summary` store 为空且镜像/记忆头无摘要时增加 30s 负缓存（session_memory_written/deleted 立即失效），不再每请求读整段 content；ADS 侧热重载切换 `enable_reset_command` 后在未命中命令时惰性重算让位（不依赖 on.loaded 重放，避免两边都不响应）。
+
+- **稳健细节**：摘要 store 同秒更新刷新插入顺序；`_own_deletes` 校验时间戳类型。
+- **`delete_session` 模式自删保护**：删除重建前记录旧记忆指纹（`_own_deletes` 列表，60s、支持连续多次），自己 `delete_session` 触发的 `session_deleted` 事件被忽略——不再取消刚排的异步摘要任务或清空累计 store；真实外部删除仍正常清理。
+- **ADS 让位惰性刷新更稳**：`handle_command` 入口统一 2s 节流重算（覆盖命令表为空/已命中两条漏刷新路径），按「ADS 是否激活 + 开关 + 关键词列表」归一化比较；负缓存读失败不写入、追加容量清理。
+- **性能：摘要桥不再每请求读库**。请求头已是摘要（当前记忆头 / ADS 请求级桥接）或 store 摘要文本已在请求中（KSM 重排到中间）时零 DB 读；仅当请求里出现与 store 不同的摘要（可能是 KSM 重排后的本会话新头）才读一次当前会话记忆头并认领，以新头为准不注回旧摘要（修复 KSM 重排 + ADS 同秒改写时 OLD/NEW 双摘要）。session 删除时一并清理空闲锁与 own-writes 记录。
+
+- **修复：跨会话摘要污染（KSM 合并视图场景）**：`_bridge_summary` 原先全量扫描 `req.messages` 中的 `[前情摘要|系统注入]`，KSM 合并视图里别的会话摘要头也在前面，会被当成本会话摘要写进 store（下次 `/resume` 合并串味）。现只以「当前会话磁盘记忆头部」为权威认领来源；请求头出现摘要（ADS 请求级桥接等）只用于避免重复注入，不写 store；旧版 KSM 带 `[session: <本会话sid>]` 前缀的摘要才按本会话认领；磁盘头被框架截断时才用本会话 store 桥接。
+- **修复：每个请求无条件重写 store 文件**：摘要头未变化时不再 `save()`。
+- **修复：3.5.x 摘要写回读改写窗口**：`_apply_summary` 在框架 `_write_lock` 内一次完成 读→头部校验→写（兼容旧版回退），并发 `update_memory` 追加的回合不再有被旧快照覆盖的窗口。
+- **修复：ADS 命令让位前提**：只有 ADS 真的启用重置命令（`enable_reset_command=true`）才让位；ADS 关闭时不再出现「两边都不响应」。ADS 探测延后到 `@on.loaded` 再对齐一次（插件加载顺序无关）。
+- **修复：仅剩摘要头时 async 回复误报「后台生成后补写」**：无正文可摘要时返回已有摘要状态。
+- **文档**：`drop_pending_buffer` hint 补充「也会丢弃 sustained-chat 还原成前文的消息」。
+- **测试**：修正框架探测（不再静默回退到 2.x 框架）；新增 `tests/test_framework_3x.py` 在真实 3.5.x 上覆盖 reset/摘要/桥接/跨会话负例/并发写/让位；旧 2.x 套件保持并在 2.34.8 上通过。
+
 <details>
 <summary>点击展开历史版本</summary>
 

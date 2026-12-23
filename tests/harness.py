@@ -50,14 +50,59 @@ class FrameworkNotFound(RuntimeError):
     pass
 
 
+def framework_generation(core_path: str | Path) -> str:
+    """Return "async" for KiraAI 3.0+ (async SessionManager) or "sync" for 2.x.
+
+    3.5.x removed core/plugin/plugin_registry.py (renamed to manager.py/registry.py),
+    so file-existence probes must not rely on that old path.
+    """
+    sm = Path(core_path) / "core" / "chat" / "session_manager.py"
+    try:
+        text = sm.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return "unknown"
+    # 2.x：同步记忆 API（fetch_memory/read_memory/write_memory）
+    if "def fetch_memory" in text and "def write_memory" in text:
+        return "sync"
+    # 3.0+：全异步会话接口（get_session/update_session/delete_session）
+    if "def get_session" in text and "def update_session" in text:
+        return "async"
+    return "unknown"
+
+
+def framework_version(core_path: str | Path) -> str:
+    try:
+        text = (Path(core_path) / "core" / "config" / "default.py").read_text(
+            encoding="utf-8", errors="ignore"
+        )
+        for line in text.splitlines():
+            if line.strip().startswith("VERSION"):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    except Exception:
+        pass
+    return "?"
+
+
+def _valid_framework(candidate: str | Path) -> bool:
+    root = Path(candidate)
+    return (root / "core" / "chat" / "session_manager.py").is_file() and (
+        root / "core" / "plugin" / "__init__.py"
+    ).is_file()
+
+
 def _detect_core_path() -> str:
-    candidates = []
     env = os.environ.get("KIRA_CORE_PATH")
     if env:
-        candidates.append(env)
-    candidates.extend(FALLBACK_CORE_PATHS)
-    for candidate in candidates:
-        if candidate and (Path(candidate) / "core" / "plugin" / "plugin_registry.py").is_file():
+        # Explicit path must be used or rejected — never silently fall back to a
+        # different framework (that is how 3.5.2 tests silently ran on 2.34.8).
+        if not _valid_framework(env):
+            raise FrameworkNotFound(
+                f"KIRA_CORE_PATH={env!r} does not look like a KiraAI checkout "
+                "(missing core/chat/session_manager.py or core/plugin/__init__.py)."
+            )
+        return str(Path(env).resolve())
+    for candidate in FALLBACK_CORE_PATHS:
+        if candidate and _valid_framework(candidate):
             return str(Path(candidate).resolve())
     raise FrameworkNotFound(
         "KiraAI framework not found. Set KIRA_CORE_PATH to the KiraAI checkout "
@@ -71,6 +116,13 @@ def bootstrap() -> Dict[str, Any]:
         return _STATE
 
     core_path = _detect_core_path()
+    gen = framework_generation(core_path)
+    if gen != "sync":
+        raise FrameworkNotFound(
+            f"KiraAI {framework_version(core_path)} ({core_path}) uses the async "
+            "SessionManager API; this legacy sync harness only covers 2.x. "
+            "Run `python3 tests/test_framework_3x.py` for KiraAI 3.x."
+        )
     sandbox = Path(tempfile.mkdtemp(prefix="reboot_tests_"))
     for sub in ("data/memory", "data/config", "data/plugin_data"):
         (sandbox / "data" / sub.split("/")[-1]).mkdir(parents=True, exist_ok=True)

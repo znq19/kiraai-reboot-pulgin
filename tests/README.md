@@ -12,6 +12,12 @@ KIRA_CORE_PATH=/path/to/KiraAI python3 tests/run_tests.py
 - 每个用例都在独立的临时沙箱、独立的 `SessionManager` 与插件实例中运行。
 - 常用参数：`--module test_summary`、`--filter async`。
 
+## 3.x 框架
+
+`run_tests.py` 会自动识别框架世代：KIRA_CORE_PATH 指向 KiraAI 3.x 时，自动转跑
+`tests/test_framework_3x.py`（真实异步 SessionManager / SQLite 路径（25 项））；旧 2.x 同步套件
+只在 2.x 上运行。显式设置的 KIRA_CORE_PATH 不合法时会直接报错，不会静默回退到其它框架。
+
 ## 反向验证（mutation check）
 
 ```bash

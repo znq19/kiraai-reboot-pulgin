@@ -34,6 +34,7 @@ from core.provider import LLMRequest
 from .compat import (
     find_ads_plugin,
     is_plugin_active,
+    read_ads_reset_command_enabled,
     read_ads_reset_commands,
     report_memory_plugins,
     verify_ads_marker,
@@ -338,10 +339,18 @@ class RebootPlugin(BasePlugin):
         # schedule). Matching is by content, not by count: a pending event from an
         # earlier write can arrive after ours and would otherwise consume the marker.
         self._own_writes: Dict[str, list] = {}
+        # delete_session 模式自删事件指纹（sid -> [[fp, ts], ...]）：忽略自己
+        # 删除重建触发的 session_deleted，避免清掉刚写的摘要/在飞摘要任务
+        self._own_deletes: Dict[str, list] = {}
         self._event_bus = None
         self._command_map: Dict[str, bool] = {}
         self._ads_plugin_id: Optional[str] = None
         self._ads_marker_ok = True
+        self._ads_cmd_enabled_seen = None
+        self._ads_cmd_list_seen: list = []
+        self._ads_sync_at = 0.0
+        # 负缓存：store 为空且刚确认过磁盘记忆头也没有摘要时，TTL 内不再每请求读整段 content
+        self._head_read_block_until: Dict[str, float] = {}
 
     # ── configuration ────────────────────────────────────────────────────────
 
@@ -390,9 +399,11 @@ class RebootPlugin(BasePlugin):
         if legacy_commands:
             reboot_commands = _legacy(reboot_commands, ["/reboot"], legacy_commands)
         self.reboot_commands = reboot_commands
+        self._orig_reboot_commands = list(reboot_commands)
 
         self.enable_resum_command = bool(cmd.get("enable_resum_command", False))
         self.resum_commands = _as_command_list(cmd.get("resum_commands"), ["/resume"])
+        self._orig_resum_commands = list(self.resum_commands)
 
         self.enable_permission = bool(
             _legacy(
@@ -609,7 +620,9 @@ class RebootPlugin(BasePlugin):
         self._locks.clear()
         self._last_tool_reset.clear()
         self._own_writes.clear()
+        self._own_deletes.clear()
         self._command_map.clear()
+        self._head_read_block_until.clear()
         if self._store is not None:
             try:
                 self._store.save()
@@ -625,14 +638,39 @@ class RebootPlugin(BasePlugin):
         return None
 
     def _setup_ads_interop(self) -> None:
+        """ADS 共存处理（可重复调用：initialize 时一次、所有插件加载完 on.loaded 再对齐一次）。
+
+        每次都从配置原始关键词列表重新计算，避免重复调用时把已让位的关键词再让一次。
+        只有 ADS 确实启用了重置命令（enable_reset_command=true）才让位；否则让位会
+        造成两边都不响应。ADS 尚未初始化时（探测不到）先不动，等 on.loaded 再判断。
+        """
         plugin_mgr = getattr(self.ctx, "plugin_mgr", None)
+        if getattr(self, "_orig_reboot_commands", None) is not None:
+            self.reboot_commands = list(self._orig_reboot_commands)
+        if getattr(self, "_orig_resum_commands", None) is not None:
+            self.resum_commands = list(self._orig_resum_commands)
+        ads_active = False
         if self.ads_interop:
             self._ads_plugin_id = find_ads_plugin(plugin_mgr)
             if self._ads_plugin_id and is_plugin_active(plugin_mgr, self._ads_plugin_id):
+                ads_active = True
                 self._ads_marker_ok = verify_ads_marker(
                     plugin_mgr, self._ads_plugin_id, SUMMARY_MARKER, logger
                 )
                 ads_commands = read_ads_reset_commands(plugin_mgr, self._ads_plugin_id)
+                raw_ads_commands = list(ads_commands or [])
+                ads_cmd_enabled = read_ads_reset_command_enabled(
+                    plugin_mgr, self._ads_plugin_id
+                )
+                self._ads_cmd_enabled_seen = ads_cmd_enabled
+                self._ads_cmd_list_seen = raw_ads_commands
+                if ads_commands and ads_cmd_enabled is False:
+                    logger.info(
+                        "[reboot] ADS 已安装但 enable_reset_command=false（重置命令未启用），"
+                        "reboot 不让位: %s",
+                        ads_commands,
+                    )
+                    ads_commands = []
                 if ads_commands:
                     if self.enable_reboot_command:
                         self.reboot_commands = yield_overlapping_commands(
@@ -642,7 +680,48 @@ class RebootPlugin(BasePlugin):
                         self.resum_commands = yield_overlapping_commands(
                             self.resum_commands, ads_commands, logger
                         )
+        if self.ads_interop and not ads_active:
+            self._ads_cmd_enabled_seen = False
+            self._ads_cmd_list_seen = []
         report_memory_plugins(plugin_mgr, self.warn_conflict, logger)
+
+    def _maybe_refresh_ads_interop(self) -> None:
+        """懒刷新：单插件热重载不重放 on.loaded。ADS 的 enable_reset_command 被切后，
+        这里按当前状态重算让位关键词，避免「让位了但 ADS 已关 → 两边都不响应」。"""
+        if not self.ads_interop:
+            return
+        now = time.monotonic()
+        if now - self._ads_sync_at < 2.0:
+            return
+        self._ads_sync_at = now
+        pm = getattr(self.ctx, "plugin_mgr", None)
+        pid = self._ads_plugin_id or find_ads_plugin(pm)
+        if not pid:
+            cur_enabled, cur_cmds = False, []
+        else:
+            try:
+                active = is_plugin_active(pm, pid)
+                cur_enabled = (
+                    read_ads_reset_command_enabled(pm, pid) if active else False
+                )
+                cur_cmds = (
+                    list(read_ads_reset_commands(pm, pid) or []) if active else []
+                )
+            except Exception:
+                return
+        cur_state = (
+            bool(cur_enabled),
+            tuple(sorted(str(c) for c in cur_cmds)),
+        )
+        prev_state = (
+            self._ads_cmd_enabled_seen,
+            tuple(sorted(str(c) for c in (self._ads_cmd_list_seen or []))),
+        )
+        if cur_state != prev_state:
+            self._setup_ads_interop()
+            self._command_map = self._build_command_map()
+        self._ads_cmd_enabled_seen = cur_enabled
+        self._ads_cmd_list_seen = list(cur_cmds)
 
     def _build_command_map(self) -> Dict[str, bool]:
         mapping: Dict[str, bool] = {}
@@ -752,7 +831,10 @@ class RebootPlugin(BasePlugin):
 
     @on.im_message(priority=Priority.HIGH)
     async def handle_command(self, event: KiraMessageEvent, *_):
-        if not self._command_map or self.session_mgr is None:
+        if self.session_mgr is None:
+            return
+        self._maybe_refresh_ads_interop()
+        if not self._command_map:
             return
         if getattr(event, "is_notice", False):
             # Notices are synthesized (cross-session sends, publish_notice). Text that
@@ -864,6 +946,17 @@ class RebootPlugin(BasePlugin):
         except Exception as e:
             self._log(f"tool unregister skipped: {e}")
 
+    @on.loaded()
+    async def refresh_ads_interop(self, *_):
+        """所有插件加载完后再对齐一次 ADS（避免 reboot 先初始化时读不到 ADS 命令/配置）。"""
+        if self.session_mgr is None:
+            return
+        try:
+            self._setup_ads_interop()
+            self._command_map = self._build_command_map()
+        except Exception as e:
+            self._log(f"late ADS interop refresh skipped: {e}")
+
     # ── request hook: tool gate + summary bridge ──────────────────────────────
 
     # 固定排在 KSM（-50）之后：KSM 会重建 req.messages，先跑会被清掉
@@ -882,49 +975,132 @@ class RebootPlugin(BasePlugin):
             getattr(event, "session", None), "sid", None
         )
         if sid:
-            self._bridge_summary(sid, req)
+            await self._bridge_summary(sid, req)
 
-    def _bridge_summary(self, sid: str, req: LLMRequest) -> None:
+    @staticmethod
+    def _summary_text_from_message(message) -> Optional[str]:
+        """从消息内容提取摘要正文；不是摘要头返回 None。"""
+        content = _msg_get(message, "content")
+        if not isinstance(content, str):
+            return None
+        pos = content.find(SUMMARY_MARKER)
+        if pos < 0 or pos > 120:
+            return None
+        body = content[pos + len(SUMMARY_MARKER):]
+        return body.split("\n", 1)[1].strip() if "\n" in body else body.strip()
+
+    def _adopt_summary_head(self, sid: str, head_text: str, has_messages: bool) -> None:
+        """把可信来源（请求头/当前会话记忆头）的摘要同步进 store；未变化不写盘。"""
+        head_text = (head_text or "").strip()
+        if not head_text or not self.cumulative_summary or self._store is None:
+            return
+        prev = (self._store.get(sid) or "").strip()
+        self._store.sync_with_head(sid, head_text, session_has_messages=has_messages)
+        if (self._store.get(sid) or "").strip() != prev:
+            self._store.save()
+
+    async def _bridge_summary(self, sid: str, req: LLMRequest) -> None:
         """Re-inject the cumulative summary for this request only.
 
-        The summary lives in the first memory chunk, which the framework evicts
-        first once the session reaches ``max_memory_length`` turns. When that
-        happens the store still holds it; we prepend it to this request (not to
-        the memory) so the session keeps its long-term context.
+        性能与隔离：
+        - 请求头已经是摘要（当前记忆头 / ADS 请求级桥接）→ 立即返回，**不读库**；
+        - 本会话 store 有摘要且请求里已出现同文本摘要（KSM 时间序可能把它排在
+          中间）→ 不重复注入、不读库；
+        - store 为空时才读一次当前会话磁盘记忆头来认领（权威来源）；
+        - 只有磁盘头被框架窗口挤掉且 store 仍有本会话摘要时，才把摘要临时桥回请求。
+        别的会话摘要（无本会话标记）永不认领。
         """
         if not self.keep_summary_alive or not self.cumulative_summary or self._store is None:
             return
         try:
-            messages = req.messages
+            messages = list(req.messages or [])
             if not messages:
                 return
-            # 摘要头不一定在 [0]：KSM 的合并视图会重排，旧版还会加 [session:] 前缀。
-            # 扫全量；找到就认领并把内容回写 store，避免长期用旧摘要重复注入。
+
+            def _head_summary_text():
+                for message in messages[:2]:
+                    if _msg_get(message, "role") == "system":
+                        continue
+                    return self._summary_text_from_message(message)
+                return None
+
+            # 1) 请求头已有摘要：无需任何处理（也不读库）
+            if _head_summary_text():
+                return
+
+            stored = (self._store.get(sid) or "").strip()
+            sid_tag = f"[session: {sid}]"
+            any_summary = False
+            own_prefixed = None
             for message in messages:
                 content = _msg_get(message, "content")
-                if not isinstance(content, str):
+                if not isinstance(content, str) or SUMMARY_MARKER not in content[:240]:
                     continue
-                pos = content.find(SUMMARY_MARKER)
-                if pos < 0 or pos > 120:
+                text = self._summary_text_from_message(message)
+                if text is None:
                     continue
-                body = content[pos + len(SUMMARY_MARKER):]
-                head_text = (
-                    body.split("\n", 1)[1].strip() if "\n" in body else body.strip()
+                any_summary = True
+                if stored and text.strip() == stored:
+                    return  # 本会话摘要已经在请求里（可能被 KSM 重排），不重复注入
+                if own_prefixed is None and sid_tag in content[:240]:
+                    own_prefixed = text
+
+            # 2) 旧版 KSM 带 [session: <本会话 sid>] 前缀的摘要：才按本会话认领
+            if own_prefixed:
+                self._adopt_summary_head(sid, own_prefixed, len(messages) > 1)
+                return
+
+            # 3) 请求里已有摘要但与 store 不同（可能是 KSM 重排后的本会话新头，
+            #    也可能是别的会话/其它写者）：读一次磁盘记忆头，以当前会话的真实头为准。
+            if stored and any_summary:
+                try:
+                    chunks = await self._sm_read_chunks(sid)
+                except Exception:
+                    chunks = []
+                head = ""
+                if chunks and is_summary_chunk(chunks[0]):
+                    head = extract_summary_text(
+                        str(_msg_get(chunks[0][0], "content", "") or "")
+                    )
+                if head and head.strip() != stored:
+                    # 本会话头已更新（如 ADS 同秒补写、KSM 重排）：认领新头；
+                    # 新摘要内容已在请求里，不再把旧 store 摘要注回去造成双摘要。
+                    self._adopt_summary_head(sid, head, True)
+                    return
+
+            # 4) 本会话 store 有摘要 → 桥回请求头（不读库）
+            if stored:
+                req.messages[:0] = [OpenAIMessage(**build_summary_chunk(stored)[0])]
+                self._log(f"summary head missing, bridged back for this request ({len(stored)} chars)")
+                return
+
+            # 5) store 为空：读一次磁盘记忆头并认领（不注入）。
+            #    负缓存：确认过「没有摘要头」后 TTL 内不再每请求读整段内容；
+            #    任何 session_memory_written / deleted 事件会立即解除缓存。
+            if time.monotonic() < self._head_read_block_until.get(sid, 0.0):
+                return
+            try:
+                chunks = await self._sm_read_chunks(sid)
+            except Exception:
+                # 读失败 ≠ 确认没有摘要头：不写负缓存，交给下次请求重试
+                return
+            if chunks and is_summary_chunk(chunks[0]):
+                head = extract_summary_text(
+                    str(_msg_get(chunks[0][0], "content", "") or "")
                 )
-                if head_text and self.cumulative_summary and self._store is not None:
-                    try:
-                        self._store.sync_with_head(
-                            sid, head_text, session_has_messages=len(messages) > 1
-                        )
-                        self._store.save()
-                    except Exception:
-                        pass
-                return
-            stored = (self._store.get(sid) or "").strip()
-            if not stored:
-                return
-            req.messages[:0] = [OpenAIMessage(**build_summary_chunk(stored)[0])]
-            self._log(f"summary head missing, bridged back for this request ({len(stored)} chars)")
+                if head:
+                    self._head_read_block_until.pop(sid, None)
+                    self._adopt_summary_head(sid, head, True)
+                    return
+            if len(self._head_read_block_until) > 256:
+                _nowm = time.monotonic()
+                for _k in [k for k, v in self._head_read_block_until.items() if v <= _nowm]:
+                    self._head_read_block_until.pop(_k, None)
+                while len(self._head_read_block_until) > 512:
+                    self._head_read_block_until.pop(
+                        next(iter(self._head_read_block_until)), None
+                    )
+            self._head_read_block_until[sid] = time.monotonic() + 30.0
         except Exception:
             pass
 
@@ -943,6 +1119,7 @@ class RebootPlugin(BasePlugin):
         sid = payload.get("session")
         if not sid:
             return
+        self._head_read_block_until.pop(sid, None)
         now = time.monotonic()
         for key in [k for k, v in self._own_writes.items() if now - v[1] > 30.0]:
             self._own_writes.pop(key, None)
@@ -978,8 +1155,29 @@ class RebootPlugin(BasePlugin):
     async def _on_session_deleted(self, event) -> None:
         payload = getattr(event, "payload", None) or {}
         sid = payload.get("session")
-        if sid:
-            self._forget_session(sid)
+        if not sid:
+            return
+        own_list = self._own_deletes.get(sid)
+        if own_list:
+            now = time.monotonic()
+            own_list[:] = [e for e in own_list
+                           if isinstance(e, (list, tuple)) and len(e) >= 2
+                           and isinstance(e[1], (int, float))
+                           and not isinstance(e[1], bool)
+                           and now - e[1] < 60.0]
+            if own_list:
+                fp_event = self._mem_fingerprint(payload.get("old_memory") or [])
+                for i, e in enumerate(own_list):
+                    if e[0] == fp_event:
+                        own_list.pop(i)
+                        if not own_list:
+                            self._own_deletes.pop(sid, None)
+                        self._log(f"ignored own delete-session event for {sid}")
+                        return
+                self._own_deletes.pop(sid, None)
+            else:
+                self._own_deletes.pop(sid, None)
+        self._forget_session(sid)
 
     def _forget_session(self, sid: str) -> None:
         self._store_forget(sid)
@@ -987,6 +1185,12 @@ class RebootPlugin(BasePlugin):
         if task is not None and not task.done():
             task.cancel()
         self._last_tool_reset.pop(sid, None)
+        self._own_writes.pop(sid, None)
+        self._own_deletes.pop(sid, None)
+        self._head_read_block_until.pop(sid, None)
+        lk = self._locks.get(sid)
+        if lk is not None and not lk.locked():
+            self._locks.pop(sid, None)
         self._log(f"session {sid} cleared/deleted, cumulative summary dropped")
 
     # ── store helpers ────────────────────────────────────────────────────────
@@ -1050,6 +1254,31 @@ class RebootPlugin(BasePlugin):
     async def _sm_recreate(self, sid: str, chunks) -> None:
         """delete_session 模式：删除并重建空壳再写入（两代）。"""
         sm = self.session_mgr
+        # 删除前记录旧记忆指纹：自己 delete_session 触发的 session_deleted 事件
+        # 晚到时不能把刚写的摘要/store/在飞摘要任务清掉。
+        try:
+            old_mem = []
+            if hasattr(sm, "read_memory"):
+                old_mem = [list(c) for c in (sm.read_memory(sid) or [])]
+            else:
+                s_old = await sm.get_session(sid, ensure_session=False)
+                old_mem = [list(c) for c in (s_old.content if s_old else [])]
+            now = time.monotonic()
+            for _k in list(self._own_deletes):
+                lst = [e for e in (self._own_deletes.get(_k) or [])
+                       if isinstance(e, (list, tuple)) and len(e) >= 2
+                       and isinstance(e[1], (int, float))
+                       and not isinstance(e[1], bool)
+                       and now - e[1] < 60.0]
+                if lst:
+                    self._own_deletes[_k] = lst
+                else:
+                    self._own_deletes.pop(_k, None)
+            self._own_deletes.setdefault(sid, []).append(
+                [self._mem_fingerprint(old_mem), now]
+            )
+        except Exception:
+            pass
         res = sm.delete_session(sid)
         if inspect.isawaitable(res):
             await res
@@ -1152,8 +1381,11 @@ class RebootPlugin(BasePlugin):
             self._store_forget(sid)
         if rest:
             self._schedule_async_summary(sid, rest, base)
-        logger.info(f"[reboot] context cleared sid={sid} ({reason}), summary scheduled")
-        return ("ok", None)
+            logger.info(f"[reboot] context cleared sid={sid} ({reason}), summary scheduled")
+            return ("ok", None)
+        # 没有可摘要的正文（例如记忆里只剩摘要头）：不要伪报「后台生成后补写」
+        logger.info(f"[reboot] context cleared sid={sid} ({reason}), no new summary needed")
+        return ("ok", base or None)
 
     async def _summarize(self, sid: str, messages: List[Any]) -> Optional[str]:
         if not messages:
@@ -1274,34 +1506,83 @@ class RebootPlugin(BasePlugin):
             pass
 
     async def _apply_summary(self, sid: str, expected_base: str, final: str):
-        """Replace the summary head.
+        """Replace the summary head (returns (applied, current_head)).
 
-        2.x 下本函数同步、read→write 之间零 await，原子性由构造保证（框架在
-        每轮末尾用 ``update_memory`` 追加，同步段内无人能插进来）。3.0 rc.1 起
-        会话接口全异步，读改写是两个**相邻** await —— 窗口与框架自身
-        ``update_memory`` 的读-改-写窗口同级；两 await 之间不安排任何其它
-        挂起点，风险量级与框架自身一致。
-
-        Returns (applied, current_head).
+        2.x：同步 read-modify-write（段内零 await）；
+        3.5.x：在框架 ``_write_lock`` 内一次完成 读→头部校验→写，避免 update_memory
+        追加的回合落在读/写之间被旧快照覆盖；
+        旧版 3.0：等锁→读→校验→写（兼容回退）。
         """
         sm = self.session_mgr
         if sm is None:
             return (False, "")
-        # 3.0：先等框架当前写入结束再读，避免读到 update_memory 提交前的旧快照。
-        # 剩余「读→写」窗口与框架自身同级；头部校验仍由调用方重试兜底。
+
+        def _transform(chunks):
+            head_now = ""
+            if chunks and is_summary_chunk(chunks[0]):
+                head_now = extract_summary_text(
+                    str(_msg_get(chunks[0][0], "content", "") or "")
+                )
+            if head_now != (expected_base or "").strip():
+                return None, (False, head_now)
+            message = build_summary_chunk(final)[0]
+            if chunks and is_summary_chunk(chunks[0]):
+                new_chunks = [[message] + list(chunks[0][1:])] + [list(c) for c in chunks[1:]]
+            elif chunks:
+                new_chunks = [[message] + list(chunks[0])] + [list(c) for c in chunks[1:]]
+            else:
+                new_chunks = [[message]]
+            if new_chunks == chunks:
+                return None, (True, head_now)
+            return new_chunks, (True, head_now)
+
+        if hasattr(sm, "read_memory") and hasattr(sm, "write_memory"):
+            chunks = [list(c) for c in (sm.read_memory(sid) or [])]
+            new_chunks, info = _transform(chunks)
+            if new_chunks is not None:
+                sm.write_memory(sid, new_chunks)
+            return info
+
+        lock = getattr(sm, "_write_lock", None)
+        db = getattr(sm, "db", None)
+        save = getattr(sm, "_save_session", None)
+        save_sig_ok = False
+        if callable(save):
+            try:
+                params = inspect.signature(save).parameters
+                save_sig_ok = len(params) >= 4 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+                )
+            except (TypeError, ValueError):
+                save_sig_ok = False
+        if lock is not None and db is not None and save_sig_ok and hasattr(db, "get_chat_session"):
+            try:
+                from core.chat.memory_metadata import normalize_memory
+            except Exception:
+                normalize_memory = None
+            if normalize_memory is not None:
+                async with lock:
+                    row = await db.get_chat_session(sid)
+                    old_content = list((row or {}).get("content") or [])
+                    chunks = [list(c) for c in old_content]
+                    new_chunks, info = _transform(chunks)
+                    if new_chunks is not None:
+                        new_content = normalize_memory(new_chunks, previous=old_content)
+                        await save(
+                            sid,
+                            {"content": new_content},
+                            "session_memory_written",
+                            {
+                                "session": sid,
+                                "old_memory": old_content,
+                                "new_memory": new_content,
+                            },
+                        )
+                return info
+
         await self._wait_framework_write_lock()
         chunks = await self._sm_read_chunks(sid)
-        head_now = ""
-        if chunks and is_summary_chunk(chunks[0]):
-            head_now = extract_summary_text(str(_msg_get(chunks[0][0], "content", "") or ""))
-        if head_now != (expected_base or "").strip():
-            return (False, head_now)
-        message = build_summary_chunk(final)[0]
-        if chunks and is_summary_chunk(chunks[0]):
-            chunks[0] = [message] + list(chunks[0][1:])
-        elif chunks:
-            chunks[0] = [message] + list(chunks[0])
-        else:
-            chunks = [[message]]
-        await self._sm_write_chunks(sid, chunks)
-        return (True, head_now)
+        new_chunks, info = _transform(chunks)
+        if new_chunks is not None:
+            await self._sm_write_chunks(sid, new_chunks)
+        return info

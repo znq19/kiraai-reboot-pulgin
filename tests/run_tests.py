@@ -63,8 +63,22 @@ def main() -> int:
     args = parser.parse_args()
 
     # Prepare paths/cwd before the framework modules are imported.
+    core_path = harness._detect_core_path()
+    gen = harness.framework_generation(core_path)
+    ver = harness.framework_version(core_path)
+    if gen == "async":
+        print(
+            f"[harness] framework : {core_path} ({ver}) — 3.x async API detected; "
+            "legacy 2.x suite does not apply, running tests/test_framework_3x.py"
+        )
+        import subprocess
+
+        return subprocess.call(
+            [sys.executable, str(HERE / "test_framework_3x.py")],
+            cwd=str(HERE.parent),
+        )
     state = harness.bootstrap()
-    print(f"[harness] framework : {state['core_path']}")
+    print(f"[harness] framework : {state['core_path']} ({ver}, sync 2.x)")
     print(f"[harness] sandbox   : {state['sandbox']}")
     print(f"[harness] plugin pkg: {state['plugin_dir']}")
     print()
