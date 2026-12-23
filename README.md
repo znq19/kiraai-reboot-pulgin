@@ -197,6 +197,16 @@ data/plugins/reboot_plugin/
 
 ## 更新日志
 
+### v2.1.5
+
+- **修复：跨会话摘要污染（KSM 合并视图场景）**：`_bridge_summary` 原先全量扫描 `req.messages` 中的 `[前情摘要|系统注入]`，KSM 合并视图里别的会话摘要头也在前面，会被当成本会话摘要写进 store（下次 `/resume` 合并串味）。现只以「当前会话磁盘记忆头部」为权威认领来源；请求头出现摘要（ADS 请求级桥接等）只用于避免重复注入，不写 store；旧版 KSM 带 `[session: <本会话sid>]` 前缀的摘要才按本会话认领；磁盘头被框架截断时才用本会话 store 桥接。
+- **修复：每个请求无条件重写 store 文件**：摘要头未变化时不再 `save()`。
+- **修复：3.5.x 摘要写回读改写窗口**：`_apply_summary` 在框架 `_write_lock` 内一次完成 读→头部校验→写（兼容旧版回退），并发 `update_memory` 追加的回合不再有被旧快照覆盖的窗口。
+- **修复：ADS 命令让位前提**：只有 ADS 真的启用重置命令（`enable_reset_command=true`）才让位；ADS 关闭时不再出现「两边都不响应」。ADS 探测延后到 `@on.loaded` 再对齐一次（插件加载顺序无关）。
+- **修复：仅剩摘要头时 async 回复误报「后台生成后补写」**：无正文可摘要时返回已有摘要状态。
+- **文档**：`drop_pending_buffer` hint 补充「也会丢弃 sustained-chat 还原成前文的消息」。
+- **测试**：修正框架探测（不再静默回退到 2.x 框架）；新增 `tests/test_framework_3x.py` 在真实 3.5.x 上覆盖 reset/摘要/桥接/跨会话负例/并发写/让位；旧 2.x 套件保持并在 2.34.8 上通过。
+
 <details>
 <summary>点击展开历史版本</summary>
 

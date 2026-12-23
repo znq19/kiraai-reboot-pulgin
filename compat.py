@@ -124,6 +124,48 @@ def read_ads_summary_marker(plugin_mgr, plugin_id: str) -> Optional[str]:
     return None
 
 
+def read_ads_reset_command_enabled(plugin_mgr, plugin_id: str) -> Optional[bool]:
+    """ADS 的重置命令开关是否开启（True/False），无法判断返回 None。
+
+    让位的前提是 ADS 真会处理这些关键词：ADS 默认 enable_reset_command=false，
+    若用户没开而 reboot 让位，就会出现两边都不响应。
+    """
+    if not plugin_mgr or not plugin_id:
+        return None
+    try:
+        inst = plugin_mgr.get_plugin_inst(plugin_id)
+        value = getattr(inst, "enable_reset_command", None)
+        if isinstance(value, bool):
+            return value
+    except Exception:
+        pass
+    try:
+        cfg = (getattr(plugin_mgr, "plugin_configs", None) or {}).get(plugin_id) or {}
+        section = cfg.get("section_command")
+        if isinstance(section, dict) and "enable_reset_command" in section:
+            return bool(section.get("enable_reset_command"))
+        if "enable_reset_command" in cfg:
+            return bool(cfg.get("enable_reset_command"))
+    except Exception:
+        pass
+    try:
+        import json as _json
+
+        from core.utils.path_utils import get_config_path
+
+        path = get_config_path() / "plugins" / f"{plugin_id}.json"
+        if path.is_file():
+            raw = _json.loads(path.read_text(encoding="utf-8"))
+            section = raw.get("section_command")
+            if isinstance(section, dict) and "enable_reset_command" in section:
+                return bool(section.get("enable_reset_command"))
+            if "enable_reset_command" in raw:
+                return bool(raw.get("enable_reset_command"))
+    except Exception:
+        pass
+    return None
+
+
 def read_ads_reset_commands(plugin_mgr, plugin_id: str) -> List[str]:
     """Read ADS' configured reset keywords, from the instance or its saved config."""
     if not plugin_mgr or not plugin_id:

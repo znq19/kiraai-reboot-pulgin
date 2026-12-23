@@ -212,7 +212,7 @@ async def test_bridge_recognises_a_summary_anywhere_and_adopts_it():
     f.plugin._store_set(SID, "OLD-STORE")
 
     prefixed = (
-        "[session: qq:dm:1] [chat_type: private] [前情摘要|系统注入] "
+        f"[session: {SID}] [chat_type: private] [前情摘要|系统注入] "
         "以下是更早对话被清理前的自动摘要，仅供延续上下文参考：\nNEW-HEAD"
     )
     req = make_llm_request(messages=[
