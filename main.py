@@ -1268,7 +1268,8 @@ class RebootPlugin(BasePlugin):
                 lst = [e for e in (self._own_deletes.get(_k) or [])
                        if isinstance(e, (list, tuple)) and len(e) >= 2
                        and isinstance(e[1], (int, float))
-                       and now - e[1] <= 60.0]
+                       and not isinstance(e[1], bool)
+                       and now - e[1] < 60.0]
                 if lst:
                     self._own_deletes[_k] = lst
                 else:
