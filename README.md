@@ -199,6 +199,8 @@ data/plugins/reboot_plugin/
 
 ### v2.1.5
 
+- **三轮审计补充**：`_bridge_summary` store 为空且镜像/记忆头无摘要时增加 30s 负缓存（session_memory_written/deleted 立即失效），不再每请求读整段 content；ADS 侧热重载切换 `enable_reset_command` 后在未命中命令时惰性重算让位（不依赖 on.loaded 重放，避免两边都不响应）。
+
 - **性能：摘要桥不再每请求读库**。请求头已是摘要（当前记忆头 / ADS 请求级桥接）或 store 摘要文本已在请求中（KSM 重排到中间）时零 DB 读；仅当请求里出现与 store 不同的摘要（可能是 KSM 重排后的本会话新头）才读一次当前会话记忆头并认领，以新头为准不注回旧摘要（修复 KSM 重排 + ADS 同秒改写时 OLD/NEW 双摘要）。session 删除时一并清理空闲锁与 own-writes 记录。
 
 - **修复：跨会话摘要污染（KSM 合并视图场景）**：`_bridge_summary` 原先全量扫描 `req.messages` 中的 `[前情摘要|系统注入]`，KSM 合并视图里别的会话摘要头也在前面，会被当成本会话摘要写进 store（下次 `/resume` 合并串味）。现只以「当前会话磁盘记忆头部」为权威认领来源；请求头出现摘要（ADS 请求级桥接等）只用于避免重复注入，不写 store；旧版 KSM 带 `[session: <本会话sid>]` 前缀的摘要才按本会话认领；磁盘头被框架截断时才用本会话 store 桥接。

@@ -428,6 +428,43 @@ async def main():
     check("3x 仅摘要头时 async 不误报后台生成",
           "后台生成" not in last and "已注入累计摘要" in last, last)
 
+    # 11) F2 store 空 + 无摘要头的负缓存：不每请求读整段会话；事件触发重读
+    sid11 = "qq:dm:10011"
+    await seed(sid11, 2)
+    p11, _ = await new_plugin({})
+    calls11 = {"n": 0}
+    orig_gs11 = sm.get_session
+    async def _count_gs(*a, **k):
+        calls11["n"] += 1
+        return await orig_gs11(*a, **k)
+    sm.get_session = _count_gs
+    req11 = LLMRequest(messages=[OpenAIMessage(role="user", content="plain-11")])
+    await p11.on_llm_request(types.SimpleNamespace(sid=sid11), req11, None)
+    n1 = calls11["n"]
+    req11b = LLMRequest(messages=[OpenAIMessage(role="user", content="plain-11b")])
+    await p11.on_llm_request(types.SimpleNamespace(sid=sid11), req11b, None)
+    n2 = calls11["n"]
+    check("3x store 空且无摘要头时后续请求不重复读库", n1 >= 1 and n2 == n1, f"{n1}->{n2}")
+    await p11._on_memory_written(types.SimpleNamespace(payload={
+        "session": sid11,
+        "new_memory": [[{"role": "user", "content": "external-write"}]],
+    }))
+    req11c = LLMRequest(messages=[OpenAIMessage(role="user", content="plain-11c")])
+    await p11.on_llm_request(types.SimpleNamespace(sid=sid11), req11c, None)
+    n3 = calls11["n"]
+    check("3x memory_written 事件后负缓存失效（重新读一次）", n3 == n2 + 1, f"{n2}->{n3}")
+    sm.get_session = orig_gs11
+
+    # 12) F7 ADS 开关热变化后惰性刷新让位（不依赖 on.loaded 重放）
+    ads_inst.enable_reset_command = False
+    pm9.configs["auto_delete_session"] = {"section_command": {"enable_reset_command": False}}
+    p9._ads_sync_at = 0.0
+    p9._maybe_refresh_ads_interop()
+    check("3x ADS 热重载关闭命令后 reboot 恢复自身关键词（惰性刷新）",
+          "/resum" in p9.resum_commands and "/resume" in p9.resum_commands
+          and p9._command_map.get("/resum") is True,
+          p9.resum_commands)
+
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
     print(f"TOTAL {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")

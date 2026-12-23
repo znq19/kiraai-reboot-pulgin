@@ -343,6 +343,10 @@ class RebootPlugin(BasePlugin):
         self._command_map: Dict[str, bool] = {}
         self._ads_plugin_id: Optional[str] = None
         self._ads_marker_ok = True
+        self._ads_cmd_enabled_seen = None
+        self._ads_sync_at = 0.0
+        # 负缓存：store 为空且刚确认过磁盘记忆头也没有摘要时，TTL 内不再每请求读整段 content
+        self._head_read_block_until: Dict[str, float] = {}
 
     # ── configuration ────────────────────────────────────────────────────────
 
@@ -613,6 +617,7 @@ class RebootPlugin(BasePlugin):
         self._last_tool_reset.clear()
         self._own_writes.clear()
         self._command_map.clear()
+        self._head_read_block_until.clear()
         if self._store is not None:
             try:
                 self._store.save()
@@ -649,6 +654,7 @@ class RebootPlugin(BasePlugin):
                 ads_cmd_enabled = read_ads_reset_command_enabled(
                     plugin_mgr, self._ads_plugin_id
                 )
+                self._ads_cmd_enabled_seen = ads_cmd_enabled
                 if ads_commands and ads_cmd_enabled is False:
                     logger.info(
                         "[reboot] ADS 已安装但 enable_reset_command=false（重置命令未启用），"
@@ -666,6 +672,27 @@ class RebootPlugin(BasePlugin):
                             self.resum_commands, ads_commands, logger
                         )
         report_memory_plugins(plugin_mgr, self.warn_conflict, logger)
+
+    def _maybe_refresh_ads_interop(self) -> None:
+        """懒刷新：单插件热重载不重放 on.loaded。ADS 的 enable_reset_command 被切后，
+        这里按当前状态重算让位关键词，避免「让位了但 ADS 已关 → 两边都不响应」。"""
+        if not self.ads_interop:
+            return
+        now = time.monotonic()
+        if now - self._ads_sync_at < 2.0:
+            return
+        self._ads_sync_at = now
+        pm = getattr(self.ctx, "plugin_mgr", None)
+        pid = self._ads_plugin_id or find_ads_plugin(pm)
+        if not pid:
+            return
+        try:
+            cur = read_ads_reset_command_enabled(pm, pid)
+        except Exception:
+            return
+        if cur != self._ads_cmd_enabled_seen:
+            self._setup_ads_interop()
+            self._command_map = self._build_command_map()
 
     def _build_command_map(self) -> Dict[str, bool]:
         mapping: Dict[str, bool] = {}
@@ -787,7 +814,10 @@ class RebootPlugin(BasePlugin):
             return
         force_summary = self._command_map.get(text.lower())
         if force_summary is None:
-            return
+            self._maybe_refresh_ads_interop()
+            force_summary = self._command_map.get(text.lower())
+            if force_summary is None:
+                return
 
         sid = event.session.sid
         # The command itself must neither reach the LLM nor enter the memory.
@@ -1015,7 +1045,11 @@ class RebootPlugin(BasePlugin):
                 self._log(f"summary head missing, bridged back for this request ({len(stored)} chars)")
                 return
 
-            # 5) store 为空：读一次磁盘记忆头并认领（不注入）
+            # 5) store 为空：读一次磁盘记忆头并认领（不注入）。
+            #    负缓存：确认过「没有摘要头」后 TTL 内不再每请求读整段内容；
+            #    任何 session_memory_written / deleted 事件会立即解除缓存。
+            if time.monotonic() < self._head_read_block_until.get(sid, 0.0):
+                return
             try:
                 chunks = await self._sm_read_chunks(sid)
             except Exception:
@@ -1025,7 +1059,10 @@ class RebootPlugin(BasePlugin):
                     str(_msg_get(chunks[0][0], "content", "") or "")
                 )
                 if head:
+                    self._head_read_block_until.pop(sid, None)
                     self._adopt_summary_head(sid, head, True)
+                    return
+            self._head_read_block_until[sid] = time.monotonic() + 30.0
         except Exception:
             pass
 
@@ -1044,6 +1081,7 @@ class RebootPlugin(BasePlugin):
         sid = payload.get("session")
         if not sid:
             return
+        self._head_read_block_until.pop(sid, None)
         now = time.monotonic()
         for key in [k for k, v in self._own_writes.items() if now - v[1] > 30.0]:
             self._own_writes.pop(key, None)
@@ -1089,6 +1127,7 @@ class RebootPlugin(BasePlugin):
             task.cancel()
         self._last_tool_reset.pop(sid, None)
         self._own_writes.pop(sid, None)
+        self._head_read_block_until.pop(sid, None)
         lk = self._locks.get(sid)
         if lk is not None and not lk.locked():
             self._locks.pop(sid, None)
