@@ -399,6 +399,8 @@ class CumulativeSummaryStore:
 
     def set(self, sid: str, summary: str) -> None:
         self._ensure_loaded()
+        # 刷新插入顺序：同秒并列时裁剪按插入序取最新，原地更新需把键移到末尾
+        self._data.pop(sid, None)
         self._data[sid] = {"summary": summary, "updated_at": int(time.time())}
 
     def pop(self, sid: str) -> None:

@@ -1162,6 +1162,7 @@ class RebootPlugin(BasePlugin):
             now = time.monotonic()
             own_list[:] = [e for e in own_list
                            if isinstance(e, (list, tuple)) and len(e) >= 2
+                           and isinstance(e[1], (int, float))
                            and (e[1] == 0.0 or now - e[1] < 60.0)]
             if own_list:
                 fp_event = self._mem_fingerprint(payload.get("old_memory") or [])
@@ -1265,6 +1266,7 @@ class RebootPlugin(BasePlugin):
             for _k in list(self._own_deletes):
                 lst = [e for e in (self._own_deletes.get(_k) or [])
                        if isinstance(e, (list, tuple)) and len(e) >= 2
+                       and isinstance(e[1], (int, float))
                        and now - e[1] <= 60.0]
                 if lst:
                     self._own_deletes[_k] = lst
