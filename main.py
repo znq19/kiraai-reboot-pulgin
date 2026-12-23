@@ -344,6 +344,7 @@ class RebootPlugin(BasePlugin):
         self._ads_plugin_id: Optional[str] = None
         self._ads_marker_ok = True
         self._ads_cmd_enabled_seen = None
+        self._ads_cmd_list_seen: list = []
         self._ads_sync_at = 0.0
         # 负缓存：store 为空且刚确认过磁盘记忆头也没有摘要时，TTL 内不再每请求读整段 content
         self._head_read_block_until: Dict[str, float] = {}
@@ -644,17 +645,21 @@ class RebootPlugin(BasePlugin):
             self.reboot_commands = list(self._orig_reboot_commands)
         if getattr(self, "_orig_resum_commands", None) is not None:
             self.resum_commands = list(self._orig_resum_commands)
+        ads_active = False
         if self.ads_interop:
             self._ads_plugin_id = find_ads_plugin(plugin_mgr)
             if self._ads_plugin_id and is_plugin_active(plugin_mgr, self._ads_plugin_id):
+                ads_active = True
                 self._ads_marker_ok = verify_ads_marker(
                     plugin_mgr, self._ads_plugin_id, SUMMARY_MARKER, logger
                 )
                 ads_commands = read_ads_reset_commands(plugin_mgr, self._ads_plugin_id)
+                raw_ads_commands = list(ads_commands or [])
                 ads_cmd_enabled = read_ads_reset_command_enabled(
                     plugin_mgr, self._ads_plugin_id
                 )
                 self._ads_cmd_enabled_seen = ads_cmd_enabled
+                self._ads_cmd_list_seen = raw_ads_commands
                 if ads_commands and ads_cmd_enabled is False:
                     logger.info(
                         "[reboot] ADS 已安装但 enable_reset_command=false（重置命令未启用），"
@@ -671,6 +676,9 @@ class RebootPlugin(BasePlugin):
                         self.resum_commands = yield_overlapping_commands(
                             self.resum_commands, ads_commands, logger
                         )
+        if self.ads_interop and not ads_active:
+            self._ads_cmd_enabled_seen = False
+            self._ads_cmd_list_seen = []
         report_memory_plugins(plugin_mgr, self.warn_conflict, logger)
 
     def _maybe_refresh_ads_interop(self) -> None:
@@ -685,14 +693,31 @@ class RebootPlugin(BasePlugin):
         pm = getattr(self.ctx, "plugin_mgr", None)
         pid = self._ads_plugin_id or find_ads_plugin(pm)
         if not pid:
-            return
-        try:
-            cur = read_ads_reset_command_enabled(pm, pid)
-        except Exception:
-            return
-        if cur != self._ads_cmd_enabled_seen:
+            cur_enabled, cur_cmds = False, []
+        else:
+            try:
+                active = is_plugin_active(pm, pid)
+                cur_enabled = (
+                    read_ads_reset_command_enabled(pm, pid) if active else False
+                )
+                cur_cmds = (
+                    list(read_ads_reset_commands(pm, pid) or []) if active else []
+                )
+            except Exception:
+                return
+        cur_state = (
+            bool(cur_enabled),
+            tuple(sorted(str(c) for c in cur_cmds)),
+        )
+        prev_state = (
+            self._ads_cmd_enabled_seen,
+            tuple(sorted(str(c) for c in (self._ads_cmd_list_seen or []))),
+        )
+        if cur_state != prev_state:
             self._setup_ads_interop()
             self._command_map = self._build_command_map()
+        self._ads_cmd_enabled_seen = cur_enabled
+        self._ads_cmd_list_seen = list(cur_cmds)
 
     def _build_command_map(self) -> Dict[str, bool]:
         mapping: Dict[str, bool] = {}
@@ -802,7 +827,10 @@ class RebootPlugin(BasePlugin):
 
     @on.im_message(priority=Priority.HIGH)
     async def handle_command(self, event: KiraMessageEvent, *_):
-        if not self._command_map or self.session_mgr is None:
+        if self.session_mgr is None:
+            return
+        self._maybe_refresh_ads_interop()
+        if not self._command_map:
             return
         if getattr(event, "is_notice", False):
             # Notices are synthesized (cross-session sends, publish_notice). Text that
@@ -814,10 +842,7 @@ class RebootPlugin(BasePlugin):
             return
         force_summary = self._command_map.get(text.lower())
         if force_summary is None:
-            self._maybe_refresh_ads_interop()
-            force_summary = self._command_map.get(text.lower())
-            if force_summary is None:
-                return
+            return
 
         sid = event.session.sid
         # The command itself must neither reach the LLM nor enter the memory.
@@ -1053,7 +1078,8 @@ class RebootPlugin(BasePlugin):
             try:
                 chunks = await self._sm_read_chunks(sid)
             except Exception:
-                chunks = []
+                # 读失败 ≠ 确认没有摘要头：不写负缓存，交给下次请求重试
+                return
             if chunks and is_summary_chunk(chunks[0]):
                 head = extract_summary_text(
                     str(_msg_get(chunks[0][0], "content", "") or "")
@@ -1062,6 +1088,14 @@ class RebootPlugin(BasePlugin):
                     self._head_read_block_until.pop(sid, None)
                     self._adopt_summary_head(sid, head, True)
                     return
+            if len(self._head_read_block_until) > 256:
+                _nowm = time.monotonic()
+                for _k in [k for k, v in self._head_read_block_until.items() if v <= _nowm]:
+                    self._head_read_block_until.pop(_k, None)
+                while len(self._head_read_block_until) > 512:
+                    self._head_read_block_until.pop(
+                        next(iter(self._head_read_block_until)), None
+                    )
             self._head_read_block_until[sid] = time.monotonic() + 30.0
         except Exception:
             pass

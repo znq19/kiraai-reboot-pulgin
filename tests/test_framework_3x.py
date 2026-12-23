@@ -464,6 +464,29 @@ async def main():
           "/resum" in p9.resum_commands and "/resume" in p9.resum_commands
           and p9._command_map.get("/resum") is True,
           p9.resum_commands)
+    # 12b) ADS 再启用：handle_command 入口即惰性刷新（当前有命中也要重算让位）
+    ads_inst.enable_reset_command = True
+    pm9.configs["auto_delete_session"] = {"section_command": {"enable_reset_command": True}}
+    p9._ads_sync_at = 0.0
+    await p9.handle_command(make_cmd_event("/resum", "qq:dm:10009"))
+    check("3x handle_command 入口惰性刷新（ADS 再启用后让位）",
+          "/resum" not in p9.resum_commands and "/resume" in p9.resum_commands,
+          p9.resum_commands)
+    # 12c) 所有关键词都被让位 → 命令表为空：关闭 ADS 后仍能惰性恢复并命中
+    p12, _ = await new_plugin({
+        "section_command.enable_resum_command": True,
+        "section_command.resum_commands": ["/resum"],
+        "section_permission.reboot_enable_permission": True,
+        "section_permission.reboot_allowed_users": [],
+    }, plugin_mgr=pm9)
+    check("3x 让位后命令表为空", not p12._command_map, p12._command_map)
+    ads_inst.enable_reset_command = False
+    pm9.configs["auto_delete_session"] = {"section_command": {"enable_reset_command": False}}
+    p12._ads_sync_at = 0.0
+    ev12 = make_cmd_event("/resum", "qq:dm:10012")
+    await p12.handle_command(ev12)
+    check("3x 命令表为空时 handle_command 仍惰性刷新恢复关键词",
+          "/resum" in p12._command_map and ev12.stopped is True, p12._command_map)
 
     print("=" * 60)
     failed = [r for r in RESULTS if not r[1]]
