@@ -7,10 +7,7 @@
       "clear_mode": {
         "type": "string",
         "name": "清空方式",
-        "options": [
-          "memory_only",
-          "delete_session"
-        ],
+        "options": ["memory_only", "delete_session"],
         "default": "memory_only",
         "hint": "memory_only=只清空上下文记忆，完整保留会话标题、会话描述与会话级能力开关（推荐）；delete_session=删除整个会话再重建，标题、描述、能力开关都会丢失。"
       },
@@ -36,9 +33,7 @@
       "reboot_commands": {
         "type": "list",
         "name": "重开指令关键词",
-        "default": [
-          "/reboot"
-        ],
+        "default": ["/reboot"],
         "hint": "整句匹配任一词即触发，每行一个。默认 /reboot。"
       },
       "enable_resum_command": {
@@ -50,9 +45,7 @@
       "resum_commands": {
         "type": "list",
         "name": "摘要重开指令关键词",
-        "default": [
-          "/resume"
-        ],
+        "default": ["/resume"],
         "hint": "整句匹配任一词即触发，每行一个。默认 /resume（注意带 e）。若同时安装 Auto Delete Session，与之重叠的关键词会让位给 ADS。"
       },
       "reboot_enable_permission": {
@@ -120,10 +113,7 @@
       "summarize_mode": {
         "type": "string",
         "name": "摘要模式",
-        "options": [
-          "async",
-          "sync"
-        ],
+        "options": ["async", "sync"],
         "default": "async",
         "hint": "async=立即重置并回复，摘要后台生成后补写（推荐，不堵塞；代价是摘要就绪后会再改一次上下文前缀，多一次缓存失效）；sync=等摘要生成完再重置并回复（确定性最高、只写一次，但会阻塞数秒到数十秒）。"
       },
